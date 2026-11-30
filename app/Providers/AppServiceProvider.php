@@ -6,9 +6,10 @@ use App\Mcp\Servers\Dolibarr as DolibarrMcpServer;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\Date;
 use Illuminate\Support\Facades\DB;
-use Laravel\Mcp\Facades\Mcp;
 use Illuminate\Support\ServiceProvider;
 use Illuminate\Validation\Rules\Password;
+use Laravel\Mcp\Facades\Mcp;
+use Laravel\Passport\Passport;
 
 class AppServiceProvider extends ServiceProvider
 {
@@ -26,6 +27,10 @@ class AppServiceProvider extends ServiceProvider
     public function boot(): void
     {
         $this->configureDefaults();
+
+        if (config('mcp.finance_oauth_enabled')) {
+            Passport::authorizationView('oauth-authorize');
+        }
     }
 
     /**

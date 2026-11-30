@@ -8,8 +8,10 @@ use DOMXPath;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Response;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use RuntimeException;
 use Throwable;
 
@@ -37,10 +39,15 @@ class DolibarrApi
         }
 
         try {
-            $explorerResponse = $this->authorizedClient($configuration, $token)
-                ->get('/api/index.php/explorer');
+            $explorerResponse = $this->request(
+                $this->authorizedReadClient($configuration, $token),
+                'get',
+                '/api/index.php/explorer',
+                operation: 'inspect_explorer',
+                configuration: $configuration,
+            );
         } catch (ConnectionException $exception) {
-            return $this->failureResult($this->describeFailure($exception));
+            return $this->failureResult($this->describeFailure($exception, 'inspect_explorer', $configuration, false));
         }
 
         if (! $explorerResponse->successful()) {
@@ -48,6 +55,11 @@ class DolibarrApi
         }
 
         $discoveredApis = $this->discoverApis($explorerResponse->body());
+
+        if ($discoveredApis === [] && str_contains($explorerResponse->body(), 'Dolibarr REST API Explorer')) {
+            $discoveredApis = $this->discoverReadableApis($configuration, $token);
+        }
+
         $importantApis = $this->importantApis($discoveredApis);
 
         return [
@@ -75,13 +87,17 @@ class DolibarrApi
         $baseUrl = $this->apiBaseUrl($configuration);
 
         try {
-            $tokenResponse = $this->httpClient($baseUrl)
-                ->get('/api/index.php/login', [
-                    'login' => $configuration->api_login,
-                    'password' => $configuration->api_password,
-                ]);
+            $tokenResponse = $this->request(
+                $this->readHttpClient($baseUrl),
+                'post',
+                '/api/index.php/login',
+                $this->loginPayload($configuration),
+                'login',
+                $configuration,
+                $baseUrl,
+            );
         } catch (ConnectionException $exception) {
-            throw new RuntimeException($this->describeFailure($exception), 0, $exception);
+            throw new RuntimeException($this->describeFailure($exception, 'login', $configuration, false), 0, $exception);
         }
 
         if (! $tokenResponse->successful()) {
@@ -105,11 +121,16 @@ class DolibarrApi
     public function customers(DolibarrConfiguration $configuration, string $search = '', int $limit = 20): array
     {
         $token = $this->accessToken($configuration);
-        $response = $this->authorizedClient($configuration, $token)
-            ->get('/api/index.php/thirdparties', [
+        $response = $this->request(
+            $this->authorizedReadClient($configuration, $token),
+            'get',
+            '/api/index.php/thirdparties',
+            [
                 'limit' => min(max($limit, 1), 100),
-                'sortfield' => 't.rowid',
-            ]);
+            ],
+            'list_customers',
+            $configuration,
+        );
 
         if (! $response->successful()) {
             throw new RuntimeException($this->responseDescription($response->status(), $response->body()));
@@ -129,15 +150,7 @@ class DolibarrApi
                 continue;
             }
 
-            $customers[] = [
-                'id' => $this->toInteger(data_get($item, 'id') ?? data_get($item, 'rowid')),
-                'name' => (string) (data_get($item, 'name') ?? data_get($item, 'nom') ?? data_get($item, 'label') ?? ''),
-                'reference' => (string) (data_get($item, 'ref') ?? data_get($item, 'code_client') ?? ''),
-                'city' => data_get($item, 'city') ?? data_get($item, 'town'),
-                'country' => data_get($item, 'country') ?? data_get($item, 'country_code'),
-                'isCustomer' => $this->toBoolean(data_get($item, 'customer') ?? data_get($item, 'client')),
-                'isSupplier' => $this->toBoolean(data_get($item, 'supplier')),
-            ];
+            $customers[] = $this->normalizeCustomerRecord($item);
 
             if (count($customers) >= $limit) {
                 break;
@@ -150,6 +163,115 @@ class DolibarrApi
         ];
     }
 
+    /** @return array<string, mixed> */
+    public function financeRecords(DolibarrConfiguration $configuration, string $type, int $page = 0, int $limit = 20, ?int $recordId = null): array
+    {
+        $endpoints = [
+            'contracts' => 'contracts',
+            'expenses' => 'expensereports',
+            'bank_accounts' => 'bankaccounts',
+            'bank_movements' => 'bankaccounts',
+            'invoice_payments' => 'invoices',
+        ];
+
+        if (! array_key_exists($type, $endpoints)) {
+            throw new RuntimeException('Tipo de consulta financiera no admitido.');
+        }
+
+        if (in_array($type, ['bank_movements', 'invoice_payments'], true) && ($recordId === null || $recordId < 1)) {
+            throw new RuntimeException('Se requiere un identificador valido para esta consulta.');
+        }
+
+        $page = max(0, min(1000, $page));
+        $limit = max(1, min(25, $limit));
+        $token = $this->accessToken($configuration);
+        $path = match ($type) {
+            'bank_movements' => '/api/index.php/bankaccounts/'.$recordId.'/lines',
+            'invoice_payments' => '/api/index.php/invoices/'.$recordId.'/payments',
+            default => '/api/index.php/'.$endpoints[$type],
+        };
+        $response = $this->request(
+            $this->authorizedReadClient($configuration, $token),
+            'get',
+            $path,
+            ['limit' => $limit, 'page' => $page],
+            'finance_'.$type,
+            $configuration,
+        );
+
+        if (! $response->successful()) {
+            throw new RuntimeException($this->responseDescription($response->status(), $response->body()));
+        }
+
+        $payload = $response->json();
+        if (! is_array($payload) || ! array_is_list($payload)) {
+            throw new RuntimeException('Dolibarr devolvio una respuesta financiera inesperada.');
+        }
+
+        $recordFields = match ($type) {
+            'contracts' => ['id', 'ref', 'socid', 'fk_soc', 'status', 'statut', 'date_contrat', 'total_ht', 'total_ttc', 'multicurrency_code'],
+            'expenses' => ['id', 'ref', 'status', 'statut', 'date_debut', 'date_fin', 'date_valid', 'date_approve', 'paid', 'total_ht', 'total_ttc', 'multicurrency_code'],
+            'bank_accounts' => ['id', 'ref', 'label', 'status', 'statut', 'currency_code', 'account_currency_code', 'balance', 'date_solde'],
+            'bank_movements' => ['id', 'ref', 'datec', 'dateo', 'datev', 'amount', 'amount_main_currency', 'fk_account', 'rappro'],
+            'invoice_payments' => ['amount', 'type', 'date', 'ref', 'fk_bank_line'],
+        };
+        $lineFields = ['id', 'fk_product', 'product_ref', 'product_label', 'type_fees_code', 'type_fees_libelle', 'date', 'date_start', 'date_start_real', 'date_end', 'qty', 'total_ht', 'total_ttc'];
+
+        $localPagination = in_array($type, ['bank_movements', 'invoice_payments'], true);
+        $validRecords = array_values(array_filter($payload, 'is_array'));
+        $pageRecords = $localPagination ? array_slice($validRecords, $page * $limit, $limit) : $validRecords;
+
+        $records = array_map(static function (array $record) use ($recordFields, $lineFields, $type): array {
+            $result = Arr::only($record, $recordFields);
+
+            if (in_array($type, ['contracts', 'expenses'], true) && is_array($record['lines'] ?? null)) {
+                $result['lines'] = array_map(
+                    static fn (array $line): array => Arr::only($line, $lineFields),
+                    array_values(array_filter($record['lines'], 'is_array')),
+                );
+            }
+
+            return $result;
+        }, $pageRecords);
+
+        return [
+            'source' => 'Dolibarr',
+            'retrieved_at' => now()->toIso8601String(),
+            'type' => $type,
+            'page' => $page,
+            'limit' => $limit,
+            'count' => count($records),
+            'may_have_more' => $localPagination ? count($validRecords) > ($page + 1) * $limit : count($payload) >= $limit,
+            'pagination_source' => $localPagination ? 'local' : 'dolibarr',
+            'records' => $records,
+        ];
+    }
+
+    /**
+     * Get a single customer/third party by ID.
+     *
+     * @return array{customer: array<string, mixed>}
+     */
+    public function customer(DolibarrConfiguration $configuration, int $customerId): array
+    {
+        $token = $this->accessToken($configuration);
+        $response = $this->request(
+            $this->authorizedReadClient($configuration, $token),
+            'get',
+            sprintf('/api/index.php/thirdparties/%d', $customerId),
+            operation: 'get_customer_by_id',
+            configuration: $configuration,
+        );
+
+        if (! $response->successful()) {
+            throw new RuntimeException($this->responseDescription($response->status(), $response->body()));
+        }
+
+        return [
+            'customer' => $this->normalizeCustomerRecord($this->normalizeObjectPayload($response->json())),
+        ];
+    }
+
     /**
      * Search products or services using the connected Dolibarr instance.
      *
@@ -158,11 +280,16 @@ class DolibarrApi
     public function searchProducts(DolibarrConfiguration $configuration, string $search = '', int $limit = 20): array
     {
         $token = $this->accessToken($configuration);
-        $response = $this->authorizedClient($configuration, $token)
-            ->get('/api/index.php/products', [
+        $response = $this->request(
+            $this->authorizedReadClient($configuration, $token),
+            'get',
+            '/api/index.php/products',
+            [
                 'limit' => min(max($limit, 1), 100),
-                'sortfield' => 'p.rowid',
-            ]);
+            ],
+            'search_products',
+            $configuration,
+        );
 
         if (! $response->successful()) {
             throw new RuntimeException($this->responseDescription($response->status(), $response->body()));
@@ -180,15 +307,7 @@ class DolibarrApi
                 continue;
             }
 
-            $products[] = [
-                'id' => $this->toInteger(data_get($item, 'id') ?? data_get($item, 'rowid')),
-                'ref' => (string) (data_get($item, 'ref') ?? ''),
-                'label' => (string) (data_get($item, 'label') ?? data_get($item, 'description') ?? ''),
-                'description' => data_get($item, 'description'),
-                'price' => data_get($item, 'price'),
-                'priceTtc' => data_get($item, 'price_ttc'),
-                'type' => data_get($item, 'type'),
-            ];
+            $products[] = $this->normalizeProductRecord($item);
 
             if (count($products) >= $limit) {
                 break;
@@ -202,6 +321,31 @@ class DolibarrApi
     }
 
     /**
+     * Get a single product or service by ID.
+     *
+     * @return array{product: array<string, mixed>}
+     */
+    public function product(DolibarrConfiguration $configuration, int $productId): array
+    {
+        $token = $this->accessToken($configuration);
+        $response = $this->request(
+            $this->authorizedReadClient($configuration, $token),
+            'get',
+            sprintf('/api/index.php/products/%d', $productId),
+            operation: 'get_product_by_id',
+            configuration: $configuration,
+        );
+
+        if (! $response->successful()) {
+            throw new RuntimeException($this->responseDescription($response->status(), $response->body()));
+        }
+
+        return [
+            'product' => $this->normalizeProductRecord($this->normalizeObjectPayload($response->json())),
+        ];
+    }
+
+    /**
      * List recent customer invoices from the connected Dolibarr instance.
      *
      * @return array{count: int, invoices: array<int, array<string, mixed>>}
@@ -209,10 +353,16 @@ class DolibarrApi
     public function invoices(DolibarrConfiguration $configuration, string $search = '', int $limit = 20): array
     {
         $token = $this->accessToken($configuration);
-        $response = $this->authorizedClient($configuration, $token)
-            ->get('/api/index.php/invoices', [
+        $response = $this->request(
+            $this->authorizedReadClient($configuration, $token),
+            'get',
+            '/api/index.php/invoices',
+            [
                 'limit' => min(max($limit, 1), 100),
-            ]);
+            ],
+            'list_invoices',
+            $configuration,
+        );
 
         if (! $response->successful()) {
             throw new RuntimeException($this->responseDescription($response->status(), $response->body()));
@@ -275,8 +425,13 @@ class DolibarrApi
     public function invoice(DolibarrConfiguration $configuration, int $invoiceId): array
     {
         $token = $this->accessToken($configuration);
-        $response = $this->authorizedClient($configuration, $token)
-            ->get(sprintf('/api/index.php/invoices/%d', $invoiceId));
+        $response = $this->request(
+            $this->authorizedReadClient($configuration, $token),
+            'get',
+            sprintf('/api/index.php/invoices/%d', $invoiceId),
+            operation: 'get_invoice',
+            configuration: $configuration,
+        );
 
         if (! $response->successful()) {
             throw new RuntimeException($this->responseDescription($response->status(), $response->body()));
@@ -287,6 +442,38 @@ class DolibarrApi
 
         return [
             'invoice' => $this->normalizeInvoiceRecord($payload),
+            'lines' => $lines,
+            'line_count' => count($lines),
+        ];
+    }
+
+    /**
+     * Get only the lines of a single invoice.
+     *
+     * @return array{invoice_id: int, lines: array<int, array<string, mixed>>, line_count: int}
+     */
+    public function invoiceLines(DolibarrConfiguration $configuration, int $invoiceId): array
+    {
+        $token = $this->accessToken($configuration);
+        $response = $this->request(
+            $this->authorizedReadClient($configuration, $token),
+            'get',
+            sprintf('/api/index.php/invoices/%d/lines', $invoiceId),
+            operation: 'get_invoice_lines',
+            configuration: $configuration,
+        );
+
+        if (! $response->successful()) {
+            throw new RuntimeException($this->responseDescription($response->status(), $response->body()));
+        }
+
+        $lines = array_map(
+            fn (array $line): array => $this->normalizeInvoiceLineRecord($line),
+            $this->normalizeListPayload($response->json()),
+        );
+
+        return [
+            'invoice_id' => $invoiceId,
             'lines' => $lines,
             'line_count' => count($lines),
         ];
@@ -332,8 +519,14 @@ class DolibarrApi
                 'sqlfilters' => $sqlFilters !== '' ? $sqlFilters : null,
             ], static fn (mixed $value): bool => $value !== null && $value !== '');
 
-            $response = $this->authorizedClient($configuration, $token)
-                ->get('/api/index.php/invoices', $query);
+            $response = $this->request(
+                $this->authorizedReadClient($configuration, $token),
+                'get',
+                '/api/index.php/invoices',
+                $query,
+                'search_invoices',
+                $configuration,
+            );
 
             if (! $response->successful()) {
                 throw new RuntimeException($this->responseDescription($response->status(), $response->body()));
@@ -401,8 +594,14 @@ class DolibarrApi
             'close_note' => filled($data['close_note'] ?? null) ? (string) $data['close_note'] : null,
         ], static fn (mixed $value): bool => $value !== null && $value !== '');
 
-        $response = $this->authorizedClient($configuration, $token)
-            ->put(sprintf('/api/index.php/invoices/%d', $invoiceId), $payload);
+        $response = $this->request(
+            $this->authorizedClient($configuration, $token),
+            'put',
+            sprintf('/api/index.php/invoices/%d', $invoiceId),
+            $payload,
+            'update_invoice',
+            $configuration,
+        );
 
         if (! $response->successful()) {
             throw new RuntimeException($this->responseDescription($response->status(), $response->body()));
@@ -451,8 +650,14 @@ class DolibarrApi
             'note_public' => filled($data['note_public'] ?? null) ? (string) $data['note_public'] : null,
         ], static fn (mixed $value): bool => $value !== null && $value !== '');
 
-        $response = $this->authorizedClient($configuration, $token)
-            ->post('/api/index.php/invoices', $payload);
+        $response = $this->request(
+            $this->authorizedClient($configuration, $token),
+            'post',
+            '/api/index.php/invoices',
+            $payload,
+            'create_invoice',
+            $configuration,
+        );
 
         if (! $response->successful()) {
             throw new RuntimeException($this->responseDescription($response->status(), $response->body()));
@@ -480,8 +685,14 @@ class DolibarrApi
                 'fk_product' => $this->toInteger($line['product_id'] ?? null),
             ], static fn (mixed $value): bool => $value !== null && $value !== '');
 
-            $lineResponse = $this->authorizedClient($configuration, $token)
-                ->post(sprintf('/api/index.php/invoices/%d/lines', $invoiceId), $linePayload);
+            $lineResponse = $this->request(
+                $this->authorizedClient($configuration, $token),
+                'post',
+                sprintf('/api/index.php/invoices/%d/lines', $invoiceId),
+                $linePayload,
+                'create_invoice_line',
+                $configuration,
+            );
 
             if (! $lineResponse->successful()) {
                 throw new RuntimeException($this->responseDescription($lineResponse->status(), $lineResponse->body()));
@@ -530,11 +741,516 @@ class DolibarrApi
     }
 
     /**
+     * Return safe read-only endpoint probes for the discovered Dolibarr modules.
+     *
+     * @param  array<int, string>  $discoveredApis
+     * @return array<int, array{name: string, label: string, method: string, path: string, query: array<string, mixed>, mcp_tools: array<int, string>}>
+     */
+    public function endpointCatalog(array $discoveredApis): array
+    {
+        $knownEndpoints = [
+            'login' => [
+                'label' => 'Login/token',
+                'method' => 'POST',
+                'path' => '/api/index.php/login',
+                'query' => [],
+                'mcp_tools' => [],
+            ],
+            'explorer' => [
+                'label' => 'API explorer',
+                'method' => 'GET',
+                'path' => '/api/index.php/explorer',
+                'query' => [],
+                'mcp_tools' => [],
+            ],
+            'accountancy' => [
+                'label' => 'Contabilidad',
+                'path' => '/api/index.php/accountancy/exportdata',
+                'query' => [],
+                'mcp_tools' => [],
+            ],
+            'agendaevents' => [
+                'label' => 'Agenda y eventos',
+                'path' => '/api/index.php/agendaevents',
+                'query' => ['limit' => 5],
+                'mcp_tools' => [],
+            ],
+            'bankaccounts' => [
+                'label' => 'Cuentas bancarias',
+                'path' => '/api/index.php/bankaccounts',
+                'query' => ['limit' => 5],
+                'mcp_tools' => [],
+            ],
+            'contacts' => [
+                'label' => 'Contactos',
+                'path' => '/api/index.php/contacts',
+                'query' => ['limit' => 5],
+                'mcp_tools' => [],
+            ],
+            'contracts' => [
+                'label' => 'Contratos',
+                'path' => '/api/index.php/contracts',
+                'query' => ['limit' => 5],
+                'mcp_tools' => [],
+            ],
+            'documents' => [
+                'label' => 'Documentos',
+                'path' => '/api/index.php/documents',
+                'query' => ['modulepart' => 'facture', 'limit' => 5],
+                'mcp_tools' => [],
+            ],
+            'donations' => [
+                'label' => 'Donaciones',
+                'path' => '/api/index.php/donations',
+                'query' => ['limit' => 5],
+                'mcp_tools' => [],
+            ],
+            'expensereports' => [
+                'label' => 'Gastos',
+                'path' => '/api/index.php/expensereports',
+                'query' => ['limit' => 5],
+                'mcp_tools' => [],
+            ],
+            'interventions' => [
+                'label' => 'Intervenciones',
+                'path' => '/api/index.php/interventions',
+                'query' => ['limit' => 5],
+                'mcp_tools' => [],
+            ],
+            'thirdparties' => [
+                'label' => 'Clientes y terceros',
+                'path' => '/api/index.php/thirdparties',
+                'query' => ['limit' => 5],
+                'mcp_tools' => ['get_customers', 'get_customer_by_id'],
+            ],
+            'products' => [
+                'label' => 'Productos y servicios',
+                'path' => '/api/index.php/products',
+                'query' => ['limit' => 5],
+                'mcp_tools' => ['search_products', 'get_product_by_id'],
+            ],
+            'invoices' => [
+                'label' => 'Facturas',
+                'path' => '/api/index.php/invoices',
+                'query' => ['limit' => 5],
+                'mcp_tools' => ['get_invoices', 'search_invoices', 'get_invoice_by_id', 'get_invoice_lines', 'create_invoice', 'update_invoice'],
+            ],
+            'members' => [
+                'label' => 'Miembros',
+                'path' => '/api/index.php/members',
+                'query' => ['limit' => 5],
+                'mcp_tools' => [],
+            ],
+            'orders' => [
+                'label' => 'Pedidos',
+                'path' => '/api/index.php/orders',
+                'query' => ['limit' => 5],
+                'mcp_tools' => [],
+            ],
+            'proposals' => [
+                'label' => 'Propuestas comerciales',
+                'path' => '/api/index.php/proposals',
+                'query' => ['limit' => 5],
+                'mcp_tools' => [],
+            ],
+            'projects' => [
+                'label' => 'Proyectos',
+                'path' => '/api/index.php/projects',
+                'query' => ['limit' => 5],
+                'mcp_tools' => [],
+            ],
+            'recruitments' => [
+                'label' => 'Reclutamiento',
+                'path' => '/api/index.php/recruitments',
+                'query' => ['limit' => 5],
+                'mcp_tools' => [],
+            ],
+            'salaries' => [
+                'label' => 'Salarios',
+                'path' => '/api/index.php/salaries',
+                'query' => ['limit' => 5],
+                'mcp_tools' => [],
+            ],
+            'setup' => [
+                'label' => 'Configuracion Dolibarr',
+                'path' => '/api/index.php/setup/dictionary',
+                'query' => ['limit' => 5],
+                'mcp_tools' => [],
+            ],
+            'status' => [
+                'label' => 'Estado API',
+                'path' => '/api/index.php/status',
+                'query' => [],
+                'mcp_tools' => [],
+            ],
+            'stockmovements' => [
+                'label' => 'Movimientos de stock',
+                'path' => '/api/index.php/stockmovements',
+                'query' => ['limit' => 5],
+                'mcp_tools' => [],
+            ],
+            'subscriptions' => [
+                'label' => 'Suscripciones',
+                'path' => '/api/index.php/subscriptions',
+                'query' => ['limit' => 5],
+                'mcp_tools' => [],
+            ],
+            'supplierinvoices' => [
+                'label' => 'Facturas de proveedor',
+                'path' => '/api/index.php/supplierinvoices',
+                'query' => ['limit' => 5],
+                'mcp_tools' => [],
+            ],
+            'supplierorders' => [
+                'label' => 'Pedidos de proveedor',
+                'path' => '/api/index.php/supplierorders',
+                'query' => ['limit' => 5],
+                'mcp_tools' => [],
+            ],
+            'tasks' => [
+                'label' => 'Tareas',
+                'path' => '/api/index.php/tasks',
+                'query' => ['limit' => 5],
+                'mcp_tools' => [],
+            ],
+            'tickets' => [
+                'label' => 'Tickets',
+                'path' => '/api/index.php/tickets',
+                'query' => ['limit' => 5],
+                'mcp_tools' => [],
+            ],
+            'users' => [
+                'label' => 'Usuarios',
+                'path' => '/api/index.php/users',
+                'query' => ['limit' => 5],
+                'mcp_tools' => [],
+            ],
+            'warehouses' => [
+                'label' => 'Almacenes',
+                'path' => '/api/index.php/warehouses',
+                'query' => ['limit' => 5],
+                'mcp_tools' => [],
+            ],
+        ];
+
+        $catalog = [];
+
+        foreach ($knownEndpoints as $name => $endpoint) {
+            if ($name === 'login') {
+                continue;
+            }
+
+            $catalog[$name] = [
+                'name' => $name,
+                'label' => $endpoint['label'],
+                'method' => $endpoint['method'] ?? 'GET',
+                'path' => $endpoint['path'],
+                'query' => $endpoint['query'],
+                'mcp_tools' => $endpoint['mcp_tools'],
+            ];
+        }
+
+        foreach ($discoveredApis as $api) {
+            $name = mb_strtolower(trim($api));
+
+            if ($name === '' || $name === 'login' || isset($catalog[$name])) {
+                continue;
+            }
+
+            $endpoint = [
+                'label' => ucfirst($name),
+                'method' => 'GET',
+                'path' => sprintf('/api/index.php/%s', $name),
+                'query' => ['limit' => 5],
+                'mcp_tools' => [],
+            ];
+
+            $catalog[$name] = [
+                'name' => $name,
+                'label' => $endpoint['label'],
+                'method' => $endpoint['method'] ?? 'GET',
+                'path' => $endpoint['path'],
+                'query' => $endpoint['query'],
+                'mcp_tools' => $endpoint['mcp_tools'],
+            ];
+        }
+
+        return array_values($catalog);
+    }
+
+    /**
+     * Probe a safe read-only Dolibarr endpoint with the configured team credentials.
+     *
+     * @param  array<string, mixed>  $query
+     * @return array{ok: bool, method: string, path: string, status: int, duration_ms: int, content_type: string|null, body_preview: mixed, body_size: int}
+     */
+    public function probeEndpoint(DolibarrConfiguration $configuration, string $path, array $query = [], ?string $token = null): array
+    {
+        $path = $this->normalizeProbePath($path);
+        $query = $this->sanitizeProbeQuery($query);
+        $startedAt = microtime(true);
+
+        if ($path === '/api/index.php/login') {
+            $response = $this->readHttpClient($this->apiBaseUrl($configuration))
+                ->post($path, $this->loginPayload($configuration));
+
+            $method = 'POST';
+        } else {
+            $token = filled($token) ? (string) $token : $this->accessToken($configuration);
+            $response = $this->authorizedReadClient($configuration, $token)->get($path, $query);
+            $method = 'GET';
+        }
+
+        return [
+            'ok' => $response->successful(),
+            'method' => $method,
+            'path' => $path,
+            'status' => $response->status(),
+            'duration_ms' => (int) round((microtime(true) - $startedAt) * 1000),
+            'content_type' => $response->header('Content-Type'),
+            'body_preview' => $this->responsePreview($response),
+            'body_size' => strlen($response->body()),
+        ];
+    }
+
+    /**
+     * Build the Dolibarr login payload expected by Suite REST API.
+     *
+     * @return array{login: string|null, password: string|null, entity: string, reset: int}
+     */
+    private function loginPayload(DolibarrConfiguration $configuration): array
+    {
+        return [
+            'login' => $configuration->api_login,
+            'password' => $configuration->api_password,
+            'entity' => (string) config('services.dolibarr.entity', '1'),
+            'reset' => (int) config('services.dolibarr.reset', 0),
+        ];
+    }
+
+    /**
      * Translate a connection exception into a friendly message.
      */
-    public function describeFailure(Throwable $exception): string
-    {
+    public function describeFailure(
+        Throwable $exception,
+        string $operation = 'unknown',
+        ?DolibarrConfiguration $configuration = null,
+        bool $shouldLog = true,
+    ): string {
+        if ($shouldLog) {
+            $this->logConnectionFailure($exception, $operation, $configuration);
+        }
+
         return 'No se pudo conectar con Dolibarr. Revisa la URL base y que la API REST este activa.';
+    }
+
+    /**
+     * @param  array<string, mixed>  $data
+     */
+    private function request(
+        PendingRequest $client,
+        string $method,
+        string $path,
+        array $data = [],
+        string $operation = 'unknown',
+        ?DolibarrConfiguration $configuration = null,
+        ?string $baseUrl = null,
+    ): Response {
+        $startedAt = microtime(true);
+        $normalizedMethod = strtolower($method);
+
+        try {
+            $response = match ($normalizedMethod) {
+                'get' => $client->get($path, $data),
+                'post' => $client->post($path, $data),
+                'put' => $client->put($path, $data),
+                default => throw new RuntimeException(sprintf('Unsupported Dolibarr HTTP method [%s].', $method)),
+            };
+        } catch (ConnectionException $exception) {
+            $this->logConnectionFailure(
+                $exception,
+                $operation,
+                $configuration,
+                $path,
+                $normalizedMethod,
+                $baseUrl,
+                $startedAt,
+            );
+
+            throw $exception;
+        }
+
+        if (! $response->successful()) {
+            $this->logHttpFailure($response, $operation, $configuration, $path, $normalizedMethod, $baseUrl, $startedAt);
+        }
+
+        return $response;
+    }
+
+    private function logConnectionFailure(
+        Throwable $exception,
+        string $operation,
+        ?DolibarrConfiguration $configuration,
+        string $path = '',
+        string $method = 'get',
+        ?string $baseUrl = null,
+        ?float $startedAt = null,
+    ): void {
+        Log::warning('Dolibarr API connection failed.', [
+            ...$this->logContext($operation, $configuration, $path, $method, $baseUrl, $startedAt),
+            'category' => 'connection',
+            'exception' => $exception::class,
+            'error' => $this->sanitizeLogText($exception->getMessage()),
+        ]);
+    }
+
+    private function logHttpFailure(
+        Response $response,
+        string $operation,
+        ?DolibarrConfiguration $configuration,
+        string $path,
+        string $method,
+        ?string $baseUrl,
+        float $startedAt,
+    ): void {
+        Log::warning('Dolibarr API returned an error response.', [
+            ...$this->logContext($operation, $configuration, $path, $method, $baseUrl, $startedAt),
+            'category' => $this->failureCategory($response->status()),
+            'status' => $response->status(),
+            'body_preview' => str($this->sanitizeLogText($response->body()))->limit(500)->toString(),
+        ]);
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function logContext(
+        string $operation,
+        ?DolibarrConfiguration $configuration,
+        string $path,
+        string $method,
+        ?string $baseUrl,
+        ?float $startedAt,
+    ): array {
+        $resolvedBaseUrl = $baseUrl
+            ?? ($configuration instanceof DolibarrConfiguration ? $this->apiBaseUrl($configuration) : null);
+
+        return array_filter([
+            'operation' => $operation,
+            'team_id' => $configuration?->team_id,
+            'base_url' => $resolvedBaseUrl,
+            'host' => is_string($resolvedBaseUrl) ? parse_url($resolvedBaseUrl, PHP_URL_HOST) : null,
+            'method' => strtoupper($method),
+            'path' => $path !== '' ? $path : null,
+            'duration_ms' => $startedAt !== null ? (int) round((microtime(true) - $startedAt) * 1000) : null,
+        ], static fn (mixed $value): bool => $value !== null && $value !== '');
+    }
+
+    private function failureCategory(int $status): string
+    {
+        return match (true) {
+            in_array($status, [401, 403], true) => 'authentication',
+            $status === 404 => 'configuration',
+            $status === 408 || $status === 429 => 'availability',
+            $status >= 500 => 'api',
+            default => 'unexpected_response',
+        };
+    }
+
+    private function normalizeProbePath(string $path): string
+    {
+        $path = trim($path);
+
+        if ($path === '') {
+            throw new RuntimeException('Selecciona un endpoint de Dolibarr para probar.');
+        }
+
+        if (str_starts_with($path, 'http://') || str_starts_with($path, 'https://')) {
+            $parsedPath = parse_url($path, PHP_URL_PATH);
+            $path = is_string($parsedPath) ? $parsedPath : '';
+        }
+
+        $path = '/'.ltrim($path, '/');
+
+        if (! str_starts_with($path, '/api/index.php/')) {
+            throw new RuntimeException('Solo se pueden probar endpoints internos de /api/index.php.');
+        }
+
+        if (str_contains($path, '..')) {
+            throw new RuntimeException('El endpoint solicitado no es valido.');
+        }
+
+        return $path;
+    }
+
+    /**
+     * @param  array<string, mixed>  $query
+     * @return array<string, scalar|null>
+     */
+    private function sanitizeProbeQuery(array $query): array
+    {
+        $safeQuery = [];
+
+        foreach ($query as $key => $value) {
+            if (! is_string($key) || ! preg_match('/^[a-zA-Z0-9_.-]+$/', $key)) {
+                continue;
+            }
+
+            if (in_array(mb_strtolower($key), ['login', 'password', 'token', 'api_key', 'apikey', 'dolapikey'], true)) {
+                continue;
+            }
+
+            if (! is_scalar($value) && $value !== null) {
+                continue;
+            }
+
+            $safeQuery[$key] = is_string($value)
+                ? mb_substr($value, 0, 250)
+                : $value;
+        }
+
+        return $safeQuery;
+    }
+
+    private function responsePreview(Response $response): mixed
+    {
+        $json = $response->json();
+
+        if (is_array($json)) {
+            return $this->limitPreviewPayload($json);
+        }
+
+        return str($this->sanitizeLogText($response->body()))->limit(2000)->toString();
+    }
+
+    private function limitPreviewPayload(mixed $payload): mixed
+    {
+        if (is_array($payload)) {
+            if (array_is_list($payload)) {
+                return array_slice(array_map(fn (mixed $item): mixed => $this->limitPreviewPayload($item), $payload), 0, 5);
+            }
+
+            $limited = [];
+
+            foreach (array_slice($payload, 0, 20, true) as $key => $value) {
+                $limited[$key] = $this->limitPreviewPayload($value);
+            }
+
+            return $limited;
+        }
+
+        if (is_string($payload)) {
+            return mb_substr($this->sanitizeLogText($payload), 0, 500);
+        }
+
+        return $payload;
+    }
+
+    private function sanitizeLogText(string $value): string
+    {
+        $value = preg_replace('/([?&](?:password|pass|token|api_key|apikey|key)=)[^&\s]+/i', '$1[redacted]', $value) ?? $value;
+
+        return preg_replace('/(DOLAPIKEY["\']?\s*[:=]\s*["\']?)[^"\'\s,}]+/i', '$1[redacted]', $value) ?? $value;
     }
 
     private function httpClient(string $baseUrl): PendingRequest
@@ -548,6 +1264,22 @@ class DolibarrApi
     private function authorizedClient(DolibarrConfiguration $configuration, string $token): PendingRequest
     {
         return $this->httpClient($this->apiBaseUrl($configuration))
+            ->withHeaders([
+                'DOLAPIKEY' => $token,
+            ]);
+    }
+
+    private function readHttpClient(string $baseUrl): PendingRequest
+    {
+        return $this->httpClient($baseUrl)->retry(
+            [250, 750],
+            when: static fn (Throwable $exception): bool => $exception instanceof ConnectionException,
+        );
+    }
+
+    private function authorizedReadClient(DolibarrConfiguration $configuration, string $token): PendingRequest
+    {
+        return $this->readHttpClient($this->apiBaseUrl($configuration))
             ->withHeaders([
                 'DOLAPIKEY' => $token,
             ]);
@@ -593,7 +1325,7 @@ class DolibarrApi
             return [];
         }
 
-        $document = new DOMDocument();
+        $document = new DOMDocument;
 
         libxml_use_internal_errors(true);
         $document->loadHTML($html);
@@ -642,11 +1374,33 @@ class DolibarrApi
             'copy as markdown',
             'copy',
             'explore',
+            'dolibarr rest api explorer',
         ], true)) {
             return null;
         }
 
         return mb_strlen($normalizedLabel) >= 3 ? $normalizedLabel : null;
+    }
+
+    /** @return array<int, string> */
+    private function discoverReadableApis(DolibarrConfiguration $configuration, string $token): array
+    {
+        $available = [];
+
+        foreach (['thirdparties', 'products', 'invoices'] as $api) {
+            try {
+                $response = $this->authorizedReadClient($configuration, $token)
+                    ->get('/api/index.php/'.$api, ['limit' => 1]);
+
+                if ($response->successful() && is_array($response->json())) {
+                    $available[] = $api;
+                }
+            } catch (Throwable) {
+                continue;
+            }
+        }
+
+        return $available;
     }
 
     private function extractToken(Response $response): ?string
@@ -695,6 +1449,70 @@ class DolibarrApi
         }
 
         return [];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function normalizeObjectPayload(mixed $payload): array
+    {
+        if (! is_array($payload)) {
+            return [];
+        }
+
+        foreach (['result', 'data'] as $key) {
+            if (isset($payload[$key]) && is_array($payload[$key])) {
+                $payload = $payload[$key];
+                break;
+            }
+        }
+
+        if (array_is_list($payload)) {
+            $first = array_values(array_filter($payload, 'is_array'))[0] ?? [];
+
+            return is_array($first) ? $first : [];
+        }
+
+        return $payload;
+    }
+
+    /**
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
+     */
+    private function normalizeCustomerRecord(array $payload): array
+    {
+        return [
+            'id' => $this->toInteger(data_get($payload, 'id') ?? data_get($payload, 'rowid')),
+            'name' => (string) (data_get($payload, 'name') ?? data_get($payload, 'nom') ?? data_get($payload, 'label') ?? ''),
+            'reference' => (string) (data_get($payload, 'ref') ?? data_get($payload, 'code_client') ?? ''),
+            'email' => data_get($payload, 'email'),
+            'phone' => data_get($payload, 'phone') ?? data_get($payload, 'phone_pro'),
+            'city' => data_get($payload, 'city') ?? data_get($payload, 'town'),
+            'country' => data_get($payload, 'country') ?? data_get($payload, 'country_code'),
+            'taxId' => data_get($payload, 'idprof1') ?? data_get($payload, 'tva_intra'),
+            'isCustomer' => $this->toBoolean(data_get($payload, 'customer') ?? data_get($payload, 'client')),
+            'isSupplier' => $this->toBoolean(data_get($payload, 'supplier')),
+        ];
+    }
+
+    /**
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
+     */
+    private function normalizeProductRecord(array $payload): array
+    {
+        return [
+            'id' => $this->toInteger(data_get($payload, 'id') ?? data_get($payload, 'rowid')),
+            'ref' => (string) (data_get($payload, 'ref') ?? ''),
+            'label' => (string) (data_get($payload, 'label') ?? data_get($payload, 'description') ?? ''),
+            'description' => data_get($payload, 'description'),
+            'price' => data_get($payload, 'price'),
+            'priceTtc' => data_get($payload, 'price_ttc'),
+            'taxRate' => data_get($payload, 'tva_tx') ?? data_get($payload, 'tax_rate'),
+            'type' => data_get($payload, 'type'),
+            'status' => data_get($payload, 'status') ?? data_get($payload, 'statut'),
+        ];
     }
 
     /**
@@ -767,19 +1585,28 @@ class DolibarrApi
                 continue;
             }
 
-            $normalizedLines[] = [
-                'id' => $this->toInteger(data_get($line, 'id') ?? data_get($line, 'rowid')),
-                'description' => (string) (data_get($line, 'desc') ?? data_get($line, 'description') ?? data_get($line, 'label') ?? ''),
-                'quantity' => data_get($line, 'qty') ?? data_get($line, 'quantity'),
-                'unitPrice' => data_get($line, 'subprice') ?? data_get($line, 'unit_price'),
-                'totalTtc' => data_get($line, 'total_ttc') ?? data_get($line, 'totalTTC') ?? data_get($line, 'total'),
-                'totalHt' => data_get($line, 'total_ht') ?? data_get($line, 'totalHT'),
-                'taxRate' => data_get($line, 'tva_tx') ?? data_get($line, 'tax_rate'),
-                'productId' => $this->toInteger(data_get($line, 'fk_product') ?? data_get($line, 'product_id')),
-            ];
+            $normalizedLines[] = $this->normalizeInvoiceLineRecord($line);
         }
 
         return $normalizedLines;
+    }
+
+    /**
+     * @param  array<string, mixed>  $line
+     * @return array<string, mixed>
+     */
+    private function normalizeInvoiceLineRecord(array $line): array
+    {
+        return [
+            'id' => $this->toInteger(data_get($line, 'id') ?? data_get($line, 'rowid')),
+            'description' => (string) (data_get($line, 'desc') ?? data_get($line, 'description') ?? data_get($line, 'label') ?? ''),
+            'quantity' => data_get($line, 'qty') ?? data_get($line, 'quantity'),
+            'unitPrice' => data_get($line, 'subprice') ?? data_get($line, 'unit_price'),
+            'totalTtc' => data_get($line, 'total_ttc') ?? data_get($line, 'totalTTC') ?? data_get($line, 'total'),
+            'totalHt' => data_get($line, 'total_ht') ?? data_get($line, 'totalHT'),
+            'taxRate' => data_get($line, 'tva_tx') ?? data_get($line, 'tax_rate'),
+            'productId' => $this->toInteger(data_get($line, 'fk_product') ?? data_get($line, 'product_id')),
+        ];
     }
 
     private function invoiceMatchesSearch(array $invoice, string $search): bool

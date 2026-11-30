@@ -32,11 +32,28 @@ class DolibarrTeamResolver
             throw new RuntimeException('Configura Dolibarr para este equipo antes de usar estas tools.');
         }
 
+        if (request()->attributes->get('finance_mcp_access') === true) {
+            $login = trim((string) config('mcp.finance_dolibarr_login', ''));
+            $password = (string) config('mcp.finance_dolibarr_password', '');
+
+            if ($login === '' || $password === '' || strcasecmp($login, (string) $configuration->api_login) === 0) {
+                throw new RuntimeException('Configura credenciales independientes de solo lectura para el acceso financiero.');
+            }
+
+            $configuration = clone $configuration;
+            $configuration->api_login = $login;
+            $configuration->api_password = $password;
+        }
+
         return $configuration;
     }
 
     private function teamSlug(Request $request): ?string
     {
+        if (request()->attributes->get('finance_mcp_access') === true) {
+            return (string) config('mcp.finance_team_slug');
+        }
+
         $teamSlug = trim((string) ($request->get('team_slug', '') ?: config('mcp.team_slug', '')));
 
         return $teamSlug !== '' ? $teamSlug : null;
